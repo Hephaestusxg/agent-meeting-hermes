@@ -16,9 +16,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const SCRIPT = path.join(HERE, '..', 'hosts', 'hermes', 'meeting.sh');
-const INSTALL = path.join(HERE, '..', 'hosts', 'hermes', 'install.sh');
-const SKILL = path.join(HERE, '..', 'hosts', 'hermes', 'meeting', 'SKILL.md');
+const SCRIPT = path.join(HERE, '..', 'bin', 'meeting');
+const INSTALL = path.join(HERE, '..', 'install.sh');
+const SKILL = path.join(HERE, '..', 'skills', 'meeting', 'SKILL.md');
 
 function tmpHome() {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'host-hermes-'));

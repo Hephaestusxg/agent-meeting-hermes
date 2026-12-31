@@ -26,7 +26,8 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
-SRC="$HERE/meeting.sh"
+SRC="$HERE/bin/meeting"
+[[ -f "$SRC" ]] || SRC="$HERE/meeting.sh"
 [[ -f "$SRC" ]] || { echo "install.sh: $SRC not found" >&2; exit 1; }
 
 mkdir -p "$BIN_DIR"
@@ -42,7 +43,9 @@ esac
 if [[ $WITH_SKILL -eq 1 ]]; then
   SKILL_DIR="${HOME}/.hermes/skills/agent-meeting/meeting"
   mkdir -p "$SKILL_DIR"
-  cp "$HERE/meeting/SKILL.md" "$SKILL_DIR/SKILL.md"
+  SKILL_SRC="$HERE/skills/meeting/SKILL.md"
+  [[ -f "$SKILL_SRC" ]] || SKILL_SRC="$HERE/meeting/SKILL.md"
+  cp "$SKILL_SRC" "$SKILL_DIR/SKILL.md"
   echo "installed: $SKILL_DIR/SKILL.md"
 fi
 
