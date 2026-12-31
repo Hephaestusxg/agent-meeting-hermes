@@ -1,0 +1,17 @@
+[project]
+name = "hermes-agent-meeting"
+version = "0.1.0"
+description = "Hermes Agent host integration for agent-meeting: tools + meeting skill + CLI"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Hephaestusxg" }]
+requires-python = ">=3.11"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Hephaestusxg/agent-meeting-hermes"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib"
+python_files = ["test_*.py"]

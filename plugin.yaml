@@ -1,0 +1,39 @@
+name: agent-meeting
+label: Agent Meeting
+version: 0.1.0
+manifest_version: 2
+author: Hephaestusxg
+kind: standalone
+homepage: https://github.com/Hephaestusxg/agent-meeting-hermes
+description: >
+  Drive the agent-meeting desktop app (a local-first meeting runtime for AI agents) from
+  Hermes: open a meeting, join a call link, hang up, check the bot's call status, list
+  archived meetings and read their minutes. Thin client over the app's local HTTP API
+  (127.0.0.1:7865, bearer token) plus a `meeting` CLI and skill. Requires the
+  agent-meeting app to be running on the same machine.
+requires_hermes: ">=0.21.6"
+platforms:
+  - linux
+  - macos
+  - windows
+provides_tools:
+  - meeting_open
+  - meeting_join
+  - meeting_leave
+  - meeting_status
+  - meeting_list
+  - meeting_notes
+provides_hooks: []
+config_schema:
+  base_url:
+    type: str
+    default: ""
+    label: App base URL
+    description: >-
+      Base URL of the agent-meeting local server (e.g. http://127.0.0.1:7865). Blank
+      discovers the newest live instance from the token folder.
+  sender:
+    type: str
+    default: hermes
+    label: Sender name
+    description: Name used for room actions such as leave.

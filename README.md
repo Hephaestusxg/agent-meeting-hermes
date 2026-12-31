@@ -42,6 +42,34 @@ bash install.sh --with-skill        # copies bin/meeting -> ~/.local/bin/meeting
 node --test tests/host-hermes.test.mjs
 ```
 
+
+## Hermes plugin (this repo is one)
+
+`plugin.yaml` + `__init__.py` + `tools.py` + `api.py` turn this repo into a Hermes plugin
+(`manifest_version: 2`, `kind: standalone`, requires Hermes >= 0.21.6, no Python deps):
+
+| tool | what it does |
+| --- | --- |
+| `meeting_status` | bot callStatus / roomId / mode / port (also tells you whether the app is reachable) |
+| `meeting_open` | create a Meet room and bring the bot in |
+| `meeting_join` | join a call URL or bare Meet code (`abc-defg-hij`) |
+| `meeting_leave` | hang up (defaults to the bot's current room) |
+| `meeting_list` | list / BM25-search archived meetings |
+| `meeting_notes` | minutes of an archived meeting (markdown/json/vtt/srt), or `live: true` for the live transcript |
+
+Install: `hermes plugins install Hephaestusxg/agent-meeting-hermes` (or from a local clone).
+Settings live under `plugins.entries.agent-meeting.settings` (`base_url`, `sender`); the
+`VIBECONF_*` env vars keep working.
+
+Local verification (2026-12-31):
+
+```text
+hermes plugins validate .           → ok: manifest, fields, requires_hermes, config schema,
+                                      loadable, capability probe (register() ran), declared tools
+python -m pytest tests/test_api.py  → 9 passed  (throwaway HTTP server + temp token dir)
+node --test tests/host-hermes.test.mjs (shell CLI tests)
+```
+
 ## Status / upstream
 
 Early host adapter extracted from agent-meeting Wave K1. Next step: package as a Hermes
