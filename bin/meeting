@@ -1,0 +1,482 @@
+#!/usr/bin/env bash
+# meeting — Hermes host CLI for agent-meeting's local HTTP API.
+#
+#   meeting open [--no-browser]        create a Google Meet and bring the bot in
+#   meeting join <url|meet-code>       join an existing call (Meet/Zoom/Teams/Slack/WhatsApp link)
+#   meeting leave [room]               hang up (room defaults to the bot's current room)
+#   meeting status                     what the bot is doing right now
+#   meeting notes <id> [--format F]    read an archived meeting's minutes (markdown by default)
+#   meeting list [--query Q]           list archived meetings (or --bots: running bot instances)
+#
+# Only talks to endpoints that exist in docs/api/openapi.yaml, plus the meeting
+# archive routes /api/meetings* (served by the app, bearer-gated; see
+# docs/hermes-host.md for that spec gap). No GUI, no kernel changes.
+#
+# This file is also a library: `source hosts/hermes/meeting.sh` defines the
+# meeting_* functions without running anything (tests/host-hermes.test.mjs does
+# exactly that). Bash 3.2 compatible (macOS /bin/bash).
+#
+# Environment:
+#   VIBECONF_BASE_URL        explicit bot base URL, e.g. http://127.0.0.1:7871
+#   VIBECONF_PORT            explicit bot port (ignored when BASE_URL is set)
+#   VIBECONF_TOKEN           explicit bearer token (skips the token file)
+#   VIBECONF_TOKEN_DIR       token directory (default ~/.vibeconferencing/local-tokens)
+#   VIBECONF_SUPERVISOR_URL  app directory (default http://127.0.0.1:7864), for `list --bots`
+#   VIBECONF_SENDER          sender name for room actions (default "hermes")
+#   VIBECONF_JSON_TOOL       force python3 | node | none for JSON post-processing
+
+MEETING_DEFAULT_PORT=7865
+MEETING_DEFAULT_SUPERVISOR="http://127.0.0.1:7864"
+
+# Exit codes: 0 ok · 1 request failed · 2 usage error · 3 app not reachable.
+
+# ---------------------------------------------------------------- small utils
+
+meeting_err() { printf 'meeting: %s\n' "$*" >&2; }
+
+# Percent-encode a string (RFC 3986 unreserved characters kept).
+meeting_urlencode() {
+  local s="$1" out="" c i
+  local LC_ALL=C
+  for (( i = 0; i < ${#s}; i++ )); do
+    c="${s:i:1}"
+    case "$c" in
+      [a-zA-Z0-9.~_-]) out+="$c" ;;
+      *) out+=$(printf '%%%02X' $(( $(printf '%d' "'$c") & 255 ))) ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+# Escape a string for embedding inside a JSON string literal.
+meeting_json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\t'/\\t}"
+  printf '%s' "$s"
+}
+
+# Join a base URL and a path without doubling slashes.
+meeting_url() {
+  local base="$1" path="$2"
+  while [[ "$base" == */ ]]; do base="${base%/}"; done
+  [[ "$path" == /* ]] || path="/$path"
+  printf '%s%s' "$base" "$path"
+}
+
+# Port number from an http(s)://host:port[/...] URL; empty when absent.
+meeting_port_from_url() {
+  local u="$1"
+  u="${u#*://}"; u="${u%%/*}"
+  case "$u" in
+    *:[0-9]*) printf '%s' "${u##*:}" ;;
+    *) printf '' ;;
+  esac
+}
+
+# Room ids are what GET/POST /api/sync/{roomId} accepts: [a-z0-9-]+.
+meeting_valid_room_id() { [[ "$1" =~ ^[a-z0-9-]+$ ]]; }
+
+# Meet code shape xxx-xxxx-xxx.
+meeting_is_meet_code() { [[ "$1" =~ ^[a-z]{3}-[a-z]{4}-[a-z]{3}$ ]]; }
+
+# `join` target → full URL on stdout. A bare Meet code becomes a Meet URL; an
+# http(s) URL passes through. Anything else is rejected (return 1).
+meeting_normalize_join_target() {
+  local t="$1"
+  t="${t#"${t%%[![:space:]]*}"}"; t="${t%"${t##*[![:space:]]}"}"
+  if meeting_is_meet_code "$t"; then
+    printf 'https://meet.google.com/%s' "$t"
+  elif [[ "$t" =~ ^https?://[^[:space:]]+$ ]]; then
+    printf '%s' "$t"
+  else
+    return 1
+  fi
+}
+
+# ------------------------------------------------------------- arg parsing
+
+# Sets: M_CMD M_POS[] M_PORT M_BASE M_JSON M_NO_BROWSER M_LIMIT M_QUERY
+#       M_FORMAT M_ROOM M_LIVE M_BOTS M_HELP.   Returns 2 on usage errors.
+meeting_parse_args() {
+  M_CMD=""; M_POS=(); M_PORT=""; M_BASE=""; M_JSON=0; M_NO_BROWSER=0
+  M_LIMIT=""; M_QUERY=""; M_FORMAT=""; M_ROOM=""; M_LIVE=0; M_BOTS=0; M_HELP=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h|--help) M_HELP=1 ;;
+      --json) M_JSON=1 ;;
+      --no-browser) M_NO_BROWSER=1 ;;
+      --live) M_LIVE=1 ;;
+      --bots) M_BOTS=1 ;;
+      --port|--base-url|--limit|--query|--format|--room)
+        if [[ $# -lt 2 ]]; then meeting_err "$1 needs a value"; return 2; fi
+        case "$1" in
+          --port) M_PORT="$2" ;;
+          --base-url) M_BASE="$2" ;;
+          --limit) M_LIMIT="$2" ;;
+          --query) M_QUERY="$2" ;;
+          --format) M_FORMAT="$2" ;;
+          --room) M_ROOM="$2" ;;
+        esac
+        shift ;;
+      --port=*) M_PORT="${1#*=}" ;;
+      --base-url=*) M_BASE="${1#*=}" ;;
+      --limit=*) M_LIMIT="${1#*=}" ;;
+      --query=*) M_QUERY="${1#*=}" ;;
+      --format=*) M_FORMAT="${1#*=}" ;;
+      --room=*) M_ROOM="${1#*=}" ;;
+      --) shift; while [[ $# -gt 0 ]]; do
+            if [[ -z "$M_CMD" ]]; then M_CMD="$1"; else M_POS+=("$1"); fi; shift
+          done; break ;;
+      -*) meeting_err "unknown option: $1"; return 2 ;;
+      *) if [[ -z "$M_CMD" ]]; then M_CMD="$1"; else M_POS+=("$1"); fi ;;
+    esac
+    shift
+  done
+  if [[ -n "$M_PORT" && ! "$M_PORT" =~ ^[0-9]+$ ]]; then meeting_err "--port must be a number"; return 2; fi
+  if [[ -n "$M_LIMIT" && ! "$M_LIMIT" =~ ^[0-9]+$ ]]; then meeting_err "--limit must be a number"; return 2; fi
+  return 0
+}
+
+# ------------------------------------------------------- token + base URL
+
+meeting_token_dir() { printf '%s' "${VIBECONF_TOKEN_DIR:-$HOME/.vibeconferencing/local-tokens}"; }
+
+# Ports that have a token file, newest file first (one per line).
+meeting_token_ports() {
+  local dir f base
+  dir="$(meeting_token_dir)"
+  [[ -d "$dir" ]] || return 0
+  # shellcheck disable=SC2012
+  ls -t "$dir" 2>/dev/null | while IFS= read -r f; do
+    base="${f%.token}"
+    [[ "$f" == *.token && "$base" =~ ^[0-9]+$ ]] && printf '%s\n' "$base"
+  done
+  return 0
+}
+
+# Token for a port: VIBECONF_TOKEN wins, else <dir>/<port>.token (trimmed).
+# Prints nothing (return 1) when neither exists.
+meeting_read_token() {
+  local port="$1" file tok
+  if [[ -n "${VIBECONF_TOKEN:-}" ]]; then printf '%s' "$VIBECONF_TOKEN"; return 0; fi
+  [[ -n "$port" ]] || return 1
+  file="$(meeting_token_dir)/$port.token"
+  [[ -r "$file" ]] || return 1
+  tok="$(tr -d '[:space:]' < "$file")"
+  [[ -n "$tok" ]] || return 1
+  printf '%s' "$tok"
+}
+
+# Base URL resolution, no network:
+#   --base-url > VIBECONF_BASE_URL > --port > VIBECONF_PORT > newest token file > 7865
+meeting_resolve_base_url() {
+  local port
+  if [[ -n "${M_BASE:-}" ]]; then printf '%s' "${M_BASE%/}"; return 0; fi
+  if [[ -n "${VIBECONF_BASE_URL:-}" ]]; then printf '%s' "${VIBECONF_BASE_URL%/}"; return 0; fi
+  port="${M_PORT:-${VIBECONF_PORT:-}}"
+  [[ -n "$port" ]] || port="$(meeting_token_ports | head -n 1)"
+  [[ -n "$port" ]] || port="$MEETING_DEFAULT_PORT"
+  printf 'http://127.0.0.1:%s' "$port"
+}
+
+# Like meeting_resolve_base_url, but when nothing was pinned explicitly, walk
+# the token files newest-first and pick the first bot that answers (token files
+# of dead instances linger). Falls back to the newest.
+meeting_pick_base_url() {
+  local p
+  if [[ -n "${M_BASE:-}" || -n "${VIBECONF_BASE_URL:-}" || -n "${M_PORT:-}" || -n "${VIBECONF_PORT:-}" ]]; then
+    meeting_resolve_base_url; return 0
+  fi
+  for p in $(meeting_token_ports); do
+    if curl -s -m 1 -o /dev/null "http://127.0.0.1:$p/api/sync/no-room" 2>/dev/null; then
+      printf 'http://127.0.0.1:%s' "$p"; return 0
+    fi
+  done
+  meeting_resolve_base_url
+}
+
+# ----------------------------------------------------------- JSON helpers
+
+# Which tool post-processes JSON: python3 (Hermes is Python, so it is there),
+# else node, else none (raw JSON is printed).
+meeting_json_tool() {
+  case "${VIBECONF_JSON_TOOL:-}" in
+    python3|node|none) printf '%s' "$VIBECONF_JSON_TOOL"; return 0 ;;
+  esac
+  if command -v python3 >/dev/null 2>&1 && python3 -c '' >/dev/null 2>&1; then printf 'python3'
+  elif command -v node >/dev/null 2>&1; then printf 'node'
+  else printf 'none'; fi
+}
+
+# meeting_json <get|kv|table> args... < json
+#   get   <path>               print one value
+#   kv    <path>...            "label: value" lines
+#   table <arrayPath> <f>...   TSV rows from an array of objects
+# Returns 3 when there is no tool or the input is not JSON.
+meeting_json() {
+  local tool; tool="$(meeting_json_tool)"
+  case "$tool" in
+    python3) python3 -c '
+import sys, json
+mode, args = sys.argv[1], sys.argv[2:]
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(3)
+def walk(o, path):
+    for k in path.split("."):
+        if k == "":
+            continue
+        if isinstance(o, dict):
+            o = o.get(k)
+        elif isinstance(o, list) and k.isdigit() and int(k) < len(o):
+            o = o[int(k)]
+        else:
+            return None
+    return o
+def show(v):
+    if v is None: return ""
+    if isinstance(v, bool): return "true" if v else "false"
+    if isinstance(v, (dict, list)): return json.dumps(v, ensure_ascii=False)
+    return str(v)
+if mode == "get":
+    print(show(walk(data, args[0])))
+elif mode == "kv":
+    for p in args:
+        print(p.split(".")[-1] + ": " + (show(walk(data, p)) or "-"))
+elif mode == "table":
+    for r in (walk(data, args[0]) or []):
+        print("\t".join(show(walk(r, f)).replace("\n", " ").replace("\t", " ") for f in args[1:]))
+' "$@" ;;
+    node) node -e '
+const fs = require("fs");
+const [mode, ...args] = process.argv.slice(1);
+let data;
+try { data = JSON.parse(fs.readFileSync(0, "utf8")); } catch { process.exit(3); }
+const walk = (o, p) => {
+  for (const k of p.split(".")) {
+    if (k === "") continue;
+    if (o && typeof o === "object" && !Array.isArray(o)) o = o[k];
+    else if (Array.isArray(o) && /^[0-9]+$/.test(k) && Number(k) < o.length) o = o[Number(k)];
+    else return null;
+  }
+  return o === undefined ? null : o;
+};
+const show = (v) => v === null ? "" : typeof v === "object" ? JSON.stringify(v) : String(v);
+if (mode === "get") console.log(show(walk(data, args[0])));
+else if (mode === "kv") for (const p of args) console.log(p.split(".").pop() + ": " + (show(walk(data, p)) || "-"));
+else if (mode === "table") for (const r of (walk(data, args[0]) || [])) console.log(args.slice(1).map((f) => show(walk(r, f)).replace(/[\n\t]/g, " ")).join("\t"));
+' "$@" ;;
+    *) return 3 ;;
+  esac
+}
+
+# ------------------------------------------------------------------- HTTP
+
+# meeting_http METHOD URL [BODY] [TOKEN]  → sets M_HTTP_CODE / M_HTTP_BODY.
+# Returns 3 when the app cannot be reached.
+meeting_http() {
+  local method="$1" url="$2" body="${3:-}" token="${4:-}" out rc
+  local args=(-sS -m 30 -X "$method" -w $'\n%{http_code}')
+  [[ -n "$token" ]] && args+=(-H "Authorization: Bearer $token")
+  if [[ "$method" == "POST" ]]; then
+    [[ -n "$body" ]] || body='{}'
+    args+=(-H "Content-Type: application/json" --data-binary "$body")
+  fi
+  out="$(curl "${args[@]}" "$url" 2>&1)"; rc=$?
+  if [[ $rc -ne 0 ]]; then
+    M_HTTP_CODE=0; M_HTTP_BODY="$out"
+    return 3
+  fi
+  M_HTTP_CODE="${out##*$'\n'}"
+  M_HTTP_BODY="${out%$'\n'*}"
+  return 0
+}
+
+# One authenticated call against the chosen bot. Prints nothing; callers read
+# M_HTTP_CODE/M_HTTP_BODY. Reports unreachable/401/other errors on stderr and
+# returns 3 (unreachable) or 1 (non-2xx).
+meeting_call() {
+  local method="$1" path="$2" body="${3:-}" url token port
+  url="$(meeting_url "$M_BASE_URL" "$path")"
+  port="$(meeting_port_from_url "$M_BASE_URL")"
+  token="$(meeting_read_token "$port" || true)"
+  meeting_http "$method" "$url" "$body" "$token"
+  if [[ $? -eq 3 ]]; then
+    meeting_err "cannot reach $M_BASE_URL — is the Agent Meeting app running? (set VIBECONF_BASE_URL / --port if it is on another port)"
+    return 3
+  fi
+  if [[ "$M_HTTP_CODE" == "401" ]]; then
+    if [[ -z "$token" ]]; then
+      meeting_err "401 unauthorized and no token found for port ${port:-?} in $(meeting_token_dir) (set VIBECONF_TOKEN or start the app)"
+    else
+      meeting_err "401 unauthorized — token for port $port was rejected (stale token file? restart the app or set VIBECONF_TOKEN)"
+    fi
+    return 1
+  fi
+  if [[ ! "$M_HTTP_CODE" =~ ^2 ]]; then
+    local why; why="$(printf '%s' "$M_HTTP_BODY" | meeting_json kv code error detail 2>/dev/null | grep -v ': -$' | tr '\n' ' ')"
+    meeting_err "HTTP $M_HTTP_CODE ${why:-$M_HTTP_BODY}"
+    return 1
+  fi
+  return 0
+}
+
+meeting_print_raw() { printf '%s\n' "$M_HTTP_BODY"; }
+
+# ---------------------------------------------------------------- commands
+
+meeting_cmd_open() {
+  local body="{\"openBrowser\":true,\"spawnAgent\":false}"
+  [[ $M_NO_BROWSER -eq 1 ]] && body="{\"openBrowser\":false,\"spawnAgent\":false}"
+  meeting_call POST /api/call/start "$body" || return $?
+  if [[ $M_JSON -eq 1 ]]; then meeting_print_raw; return 0; fi
+  local room url
+  room="$(printf '%s' "$M_HTTP_BODY" | meeting_json get roomId 2>/dev/null)"
+  url="$(printf '%s' "$M_HTTP_BODY" | meeting_json get url 2>/dev/null)"
+  if [[ -z "$room$url" ]]; then meeting_print_raw; return 0; fi
+  printf 'meeting created\nroom: %s\nurl: %s\n' "${room:--}" "${url:--}"
+}
+
+meeting_cmd_join() {
+  local target="${M_POS[0]:-}" url
+  if [[ -z "$target" ]]; then meeting_err "join needs a URL or Meet code: meeting join <url>"; return 2; fi
+  if ! url="$(meeting_normalize_join_target "$target")"; then
+    meeting_err "not a call URL or Meet code: $target"; return 2
+  fi
+  meeting_call POST /api/call/join "{\"url\":\"$(meeting_json_escape "$url")\"}" || return $?
+  if [[ $M_JSON -eq 1 ]]; then meeting_print_raw; return 0; fi
+  local room already
+  room="$(printf '%s' "$M_HTTP_BODY" | meeting_json get roomId 2>/dev/null)"
+  already="$(printf '%s' "$M_HTTP_BODY" | meeting_json get alreadyInCall 2>/dev/null)"
+  if [[ "$already" == "true" ]]; then printf 'already in call\nroom: %s\n' "${room:--}"
+  else printf 'joining\nroom: %s\n' "${room:--}"; fi
+}
+
+# Current room of the bot (from no-room status), empty when idle.
+meeting_current_room() {
+  meeting_call GET /api/sync/no-room || return $?
+  printf '%s' "$M_HTTP_BODY" | meeting_json get roomId 2>/dev/null
+}
+
+meeting_cmd_leave() {
+  local room="${M_POS[0]:-$M_ROOM}" sender
+  if [[ -z "$room" ]]; then
+    room="$(meeting_current_room)" || return $?
+  fi
+  if [[ -z "$room" ]]; then meeting_err "not in a call (nothing to leave)"; return 1; fi
+  if ! meeting_valid_room_id "$room"; then meeting_err "invalid room id: $room"; return 2; fi
+  sender="${VIBECONF_SENDER:-hermes}"
+  meeting_call POST "/api/sync/$room" "{\"sender\":\"$(meeting_json_escape "$sender")\",\"role\":\"bot\",\"meta\":{\"action\":\"leave\"}}" || return $?
+  if [[ $M_JSON -eq 1 ]]; then meeting_print_raw; return 0; fi
+  printf 'left\nroom: %s\n' "$room"
+}
+
+meeting_cmd_status() {
+  meeting_call GET /api/sync/no-room || return $?
+  if [[ $M_JSON -eq 1 ]]; then meeting_print_raw; return 0; fi
+  local out
+  out="$(printf '%s' "$M_HTTP_BODY" | meeting_json kv status.callStatus roomId callId currentMeetUrl status.mode status.configuredBotName status.currentCallBotName status.localServerPort 2>/dev/null)" \
+    || { meeting_print_raw; return 0; }
+  printf '%s\n' "$out"
+}
+
+meeting_cmd_list() {
+  if [[ $M_BOTS -eq 1 ]]; then
+    local sup="${VIBECONF_SUPERVISOR_URL:-$MEETING_DEFAULT_SUPERVISOR}"
+    meeting_http GET "$(meeting_url "$sup" /api/instances)" "" ""
+    if [[ $? -eq 3 ]]; then meeting_err "cannot reach the app directory at $sup"; return 3; fi
+    if [[ ! "$M_HTTP_CODE" =~ ^2 ]]; then meeting_err "HTTP $M_HTTP_CODE from $sup/api/instances"; return 1; fi
+    if [[ $M_JSON -eq 1 ]]; then meeting_print_raw; return 0; fi
+    printf 'port\tbotName\tprofile\tcallStatus\troomId\n'
+    printf '%s' "$M_HTTP_BODY" | meeting_json table instances port botName profile callStatus roomId 2>/dev/null || meeting_print_raw
+    return 0
+  fi
+  local qs="limit=${M_LIMIT:-25}"
+  [[ -n "$M_QUERY" ]] && qs="$qs&q=$(meeting_urlencode "$M_QUERY")"
+  meeting_call GET "/api/meetings?$qs" || return $?
+  if [[ $M_JSON -eq 1 ]]; then meeting_print_raw; return 0; fi
+  printf 'id\ttitle\tplatform\tstartedAt\tactions\n'
+  printf '%s' "$M_HTTP_BODY" | meeting_json table meetings id title platform startedAt actionCount 2>/dev/null || meeting_print_raw
+}
+
+meeting_cmd_notes() {
+  local id="${M_POS[0]:-}" fmt="${M_FORMAT:-markdown}"
+  if [[ -z "$id" ]]; then meeting_err "notes needs a meeting id: meeting notes <id>  (ids: meeting list)"; return 2; fi
+  case "$fmt" in markdown|md|json|vtt|srt) ;; *) meeting_err "unknown --format: $fmt (markdown|json|vtt|srt)"; return 2 ;; esac
+  if [[ $M_LIVE -eq 0 ]]; then
+    meeting_call POST "/api/meetings/$(meeting_urlencode "$id")/export" "{\"format\":\"$fmt\"}"
+    local rc=$?
+    if [[ $rc -eq 0 ]]; then
+      if [[ $M_JSON -eq 1 ]]; then meeting_print_raw; return 0; fi
+      local text
+      if text="$(printf '%s' "$M_HTTP_BODY" | meeting_json get body 2>/dev/null)"; then printf '%s\n' "$text"
+      else meeting_print_raw; fi
+      return 0
+    fi
+    # Not archived yet: a room id of a call in progress still has a live transcript.
+    if [[ "$M_HTTP_CODE" != "404" ]] || ! meeting_valid_room_id "$id"; then return $rc; fi
+    meeting_err "no archived meeting '$id' — trying the live room transcript"
+  fi
+  if ! meeting_valid_room_id "$id"; then meeting_err "invalid room id: $id"; return 2; fi
+  meeting_call GET "/api/sync/$id" || return $?
+  if [[ $M_JSON -eq 1 ]]; then meeting_print_raw; return 0; fi
+  printf '# Live transcript — %s\n\n' "$id"
+  printf '%s' "$M_HTTP_BODY" | meeting_json table transcript.entries timestamp participantName text 2>/dev/null \
+    | awk -F'\t' '{ printf "- [%s] %s: %s\n", $1, $2, $3 }' || meeting_print_raw
+}
+
+# ------------------------------------------------------------------- main
+
+meeting_usage() {
+  cat <<'EOF'
+usage: meeting <command> [options]
+
+commands:
+  open [--no-browser]            create a Google Meet and bring the bot in
+  join <url|meet-code>           join an existing call
+  leave [room]                   hang up (default: the bot's current room)
+  status                         call status of the bot
+  notes <id> [--format F] [--live]
+                                 minutes of an archived meeting (markdown|json|vtt|srt);
+                                 --live reads the transcript of a room in progress
+  list [--query Q] [--limit N]   archived meetings; --bots lists running bot instances
+
+global options:
+  --port N | --base-url URL      pick a bot (default: newest live token in
+                                 ~/.vibeconferencing/local-tokens, else 7865)
+  --json                         print the raw API response
+  -h, --help
+
+env: VIBECONF_BASE_URL VIBECONF_PORT VIBECONF_TOKEN VIBECONF_TOKEN_DIR
+     VIBECONF_SUPERVISOR_URL VIBECONF_SENDER
+EOF
+}
+
+meeting_main() {
+  meeting_parse_args "$@" || { meeting_usage >&2; return 2; }
+  if [[ $M_HELP -eq 1 || -z "$M_CMD" || "$M_CMD" == "help" ]]; then meeting_usage; return 0; fi
+  case "$M_CMD" in open|join|leave|status|notes|list) ;; *)
+    meeting_err "unknown command: $M_CMD"; meeting_usage >&2; return 2 ;;
+  esac
+  command -v curl >/dev/null 2>&1 || { meeting_err "curl is required"; return 3; }
+  if [[ "$(meeting_json_tool)" == "none" ]]; then
+    meeting_err "note: neither python3 nor node found — output will be raw JSON"
+  fi
+  # Argument problems should not need a running app.
+  case "$M_CMD" in
+    join) [[ -n "${M_POS[0]:-}" ]] || { meeting_err "join needs a URL or Meet code: meeting join <url>"; return 2; } ;;
+    notes) [[ -n "${M_POS[0]:-}" ]] || { meeting_err "notes needs a meeting id: meeting notes <id>  (ids: meeting list)"; return 2; } ;;
+  esac
+  if [[ $M_CMD == list && $M_BOTS -eq 1 ]]; then M_BASE_URL=""; else M_BASE_URL="$(meeting_pick_base_url)"; fi
+  "meeting_cmd_$M_CMD"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  meeting_main "$@"
+  exit $?
+fi
